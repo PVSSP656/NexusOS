@@ -1,0 +1,266 @@
+"""
+cli/app.py — PAIOS terminal interface and main entry point.
+
+Provides:
+  - Startup health check (FR-C-06: graceful degradation)
+  - Async chat loop with conversation history (FR-C-04)
+  - Rich terminal output for a professional feel
+  - Structured logging from the first message (FR-C-07)
+  - Correlation ID per request (FR-C-07)
+
+Run with:  python -m paios.cli.app
+Or:        paios   (if installed via pip)
+"""
+
+import asyncio
+import sys
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import Prompt
+from rich.text import Text
+from rich import print as rprint
+
+from paios.config.settings import get_settings
+from paios.core.ports.llm_provider import ConversationHistory, Message
+from paios.adapters.llm.factory import get_llm_provider
+from paios.observability.logger import configure_logging, get_logger, audit, new_correlation_id
+
+console = Console()
+log = get_logger(__name__)
+
+# ── System prompt ────────────────────────────────────────────────────────────
+# Kept minimal for Phase 1. Phase 2+ will inject context from Memory and RAG.
+_SYSTEM_PROMPT_TEMPLATE = """You are PAIOS — the Personal AI Operating System for {user_name}.
+
+You are an intelligent assistant running entirely on the user's local machine.
+You help with study planning, knowledge retrieval, task management, and reasoning.
+
+Core rules:
+1. Be direct and concise. {user_name} is a busy student.
+2. If you do not know something, say so — do not hallucinate.
+3. You are currently in basic chat mode (Phase 1). Advanced features like
+   memory, RAG, and tool execution are coming in later phases.
+4. Always be honest about your limitations as a local {model} model.
+"""
+
+
+async def run_health_check() -> bool:
+    """
+    Verify LM Studio is running before entering the chat loop.
+    Returns True if healthy, prints a helpful error and returns False otherwise.
+    Satisfies FR-C-06.
+    """
+    cfg = get_settings()
+    provider = get_llm_provider()
+
+    with console.status("[bold cyan]Connecting to LM Studio...[/bold cyan]"):
+        healthy = await provider.health_check()
+
+    if healthy:
+        console.print(
+            f"[green]✓[/green] LM Studio connected · model: [bold]{cfg.llm.model}[/bold]"
+        )
+        return True
+    else:
+        console.print(
+            Panel(
+                Text.assemble(
+                    ("LM Studio is not reachable.\n\n", "bold red"),
+                    ("Make sure:\n", "yellow"),
+                    ("  1. LM Studio is open\n", ""),
+                    ("  2. A model is loaded (e.g. Qwen2.5-0.5B-Instruct)\n", ""),
+                    ("  3. The local server is started (port 1234)\n", ""),
+                    (f"\nExpected URL: {cfg.llm.base_url}", "dim"),
+                ),
+                title="[red]Connection Failed[/red]",
+                border_style="red",
+            )
+        )
+        log.error("startup_health_check_failed", base_url=cfg.llm.base_url)
+        return False
+
+
+def print_banner(cfg: object) -> None:
+    """Print the PAIOS startup banner."""
+    from paios import __version__
+    settings = get_settings()
+    console.print(
+        Panel(
+            Text.assemble(
+                ("PAIOS", "bold cyan"),
+                (" — Personal AI Operating System\n", "cyan"),
+                (f"Version {__version__} · Phase 1: Foundation\n", "dim"),
+                (f"User: {settings.app.user_name} · Model: {settings.llm.model}", "dim"),
+            ),
+            border_style="cyan",
+            padding=(0, 2),
+        )
+    )
+    console.print("[dim]Type [bold]/help[/bold] for commands · [bold]/quit[/bold] to exit[/dim]\n")
+
+
+def print_help() -> None:
+    """Display available commands."""
+    commands = {
+        "/help": "Show this help message",
+        "/clear": "Clear conversation history",
+        "/health": "Re-check LM Studio connection",
+        "/history": "Show conversation turn count",
+        "/quit or /exit": "Exit PAIOS",
+    }
+    console.print("\n[bold cyan]Available Commands[/bold cyan]")
+    for cmd, desc in commands.items():
+        console.print(f"  [bold]{cmd}[/bold] — {desc}")
+    console.print()
+
+
+async def chat_loop() -> None:
+    """
+    Main async chat loop.
+
+    Each user input gets a fresh correlation ID for tracing.
+    Conversation history is managed by ConversationHistory with a
+    configurable rolling window.
+    """
+    cfg = get_settings()
+    provider = get_llm_provider()
+
+    history = ConversationHistory(max_turns=cfg.llm_behaviour.context_window_turns)
+    history.set_system(
+        _SYSTEM_PROMPT_TEMPLATE.format(
+            user_name=cfg.app.user_name,
+            model=cfg.llm.model,
+        )
+    )
+
+    audit.session_start(user=cfg.app.user_name)
+    turns = 0
+
+    while True:
+        # ── Get user input ───────────────────────────────────────────────────
+        try:
+            user_input = Prompt.ask(
+                f"\n[bold green]{cfg.app.user_name}[/bold green]",
+                console=console,
+            ).strip()
+        except (KeyboardInterrupt, EOFError):
+            break
+
+        if not user_input:
+            continue
+
+        # ── Handle slash commands ────────────────────────────────────────────
+        if user_input.startswith("/"):
+            cmd = user_input.lower().split()[0]
+
+            if cmd in ("/quit", "/exit"):
+                break
+            elif cmd == "/help":
+                print_help()
+                continue
+            elif cmd == "/clear":
+                history.clear()
+                console.print("[dim]Conversation history cleared.[/dim]")
+                continue
+            elif cmd == "/health":
+                await run_health_check()
+                continue
+            elif cmd == "/history":
+                console.print(
+                    f"[dim]Conversation turns in context: {history.turn_count} "
+                    f"(max: {cfg.llm_behaviour.context_window_turns})[/dim]"
+                )
+                continue
+            else:
+                console.print(f"[yellow]Unknown command: {cmd}. Type /help.[/yellow]")
+                continue
+
+        # ── LLM call ─────────────────────────────────────────────────────────
+        cid = new_correlation_id()
+        log.info("user_input", text=user_input[:200], correlation_id=cid)
+
+        history.add_user(user_input)
+
+        try:
+            with console.status("[dim]Thinking...[/dim]", spinner="dots"):
+                response = await provider.complete(
+                    messages=history.messages,
+                    agent="cli",
+                )
+
+            history.add_assistant(response.content)
+            turns += 1
+
+            # Pretty print the response
+            console.print(f"\n[bold blue]PAIOS[/bold blue]")
+            console.print(response.content)
+            console.print(
+                f"\n[dim]({response.total_tokens} tokens · "
+                f"{response.latency_ms:.0f}ms · {response.model})[/dim]"
+            )
+
+            log.info(
+                "assistant_response",
+                turns=turns,
+                total_tokens=response.total_tokens,
+                latency_ms=round(response.latency_ms, 1),
+            )
+
+        except ConnectionError as exc:
+            console.print(f"\n[red]Connection Error:[/red] {exc}")
+            # Remove the user message we added — the turn didn't complete
+            if history.messages:
+                history.messages.pop()
+        except TimeoutError as exc:
+            console.print(f"\n[red]Timeout:[/red] {exc}")
+            if history.messages:
+                history.messages.pop()
+        except Exception as exc:
+            console.print(f"\n[red]Error:[/red] {exc}")
+            log.error("chat_loop_error", error=str(exc))
+            if history.messages:
+                history.messages.pop()
+
+    # ── Session end ──────────────────────────────────────────────────────────
+    audit.session_end(user=cfg.app.user_name, turns=turns)
+    console.print(
+        f"\n[dim]Session ended · {turns} turn(s) · goodbye, {cfg.app.user_name}.[/dim]"
+    )
+
+
+async def async_main() -> None:
+    """Async entry point: configure logging → health check → chat loop."""
+    cfg = get_settings()
+
+    configure_logging(
+        level=cfg.logging.level,
+        console=cfg.app.debug,  # Only print log lines to console in debug mode
+        log_dir=cfg.paths.log_dir,
+    )
+
+    log.info("paios_starting", user=cfg.app.user_name, debug=cfg.app.debug)
+
+    print_banner(cfg)
+
+    healthy = await run_health_check()
+    if not healthy:
+        # FR-C-06: graceful degradation — warn but offer offline mode
+        console.print(
+            "[yellow]Warning:[/yellow] Running in offline mode. "
+            "LLM calls will fail until LM Studio is available.\n"
+        )
+
+    await chat_loop()
+
+
+def main() -> None:
+    """Synchronous entry point for the `paios` CLI command."""
+    try:
+        asyncio.run(async_main())
+    except KeyboardInterrupt:
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
