@@ -230,10 +230,15 @@ class Orchestrator:
 
         if self._registry is not None and self._registry.has(request.domain):
             agent = self._registry.get(request.domain)
+            # Pass system="" so BaseAgent.run() falls back to the agent's own
+            # system_prompt.  The CLI's general PAIOS prompt must not override
+            # specialist agents (e.g. KnowledgeAgent uses a grounded-retrieval
+            # prompt; receiving the general prompt causes the LLM to ignore the
+            # retrieved excerpts and answer from training data instead).
             agent_response = await agent.run(
                 user_text=request.text,
                 history=messages,
-                system=system,
+                system="",
             )
             log.debug(
                 "agent_dispatch_complete",

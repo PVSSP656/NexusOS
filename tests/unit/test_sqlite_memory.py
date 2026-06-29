@@ -462,9 +462,12 @@ class TestSQLiteAdapterGetStudyStreak:
     async def test_multiple_sessions_same_day_count_as_one(
         self, adapter: SQLiteMemoryAdapter
     ) -> None:
-        now = datetime.datetime.now(_UTC)
-        await adapter.save_session(_session(started_at=now))
-        await adapter.save_session(_session(started_at=now + datetime.timedelta(hours=2)))
+        # Use a fixed midday timestamp so +2h cannot cross midnight and
+        # land on a different calendar day (would make this test flaky near UTC midnight).
+        today = datetime.datetime.now(_UTC).date()
+        noon = datetime.datetime(today.year, today.month, today.day, 12, 0, 0, tzinfo=_UTC)
+        await adapter.save_session(_session(started_at=noon))
+        await adapter.save_session(_session(started_at=noon + datetime.timedelta(hours=2)))
         streak = await adapter.get_study_streak()
         assert streak == 1  # same day, not 2
 

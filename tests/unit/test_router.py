@@ -321,3 +321,219 @@ class TestConfidenceOrdering:
         domain_result = router.route("explain eigenvalues")   # STUDY domain
         general_result = router.route("hello")                # GENERAL
         assert domain_result.confidence >= general_result.confidence
+
+
+# ── Knowledge routing tests ───────────────────────────────────────────────────
+
+class TestKnowledgeRouting:
+    """
+    ingest / search-knowledge inputs must route to
+    SINGLE_AGENT + Domain.KNOWLEDGE so the Orchestrator dispatches to
+    KnowledgeAgent rather than the raw LLM.
+    """
+
+    @pytest.mark.parametrize("text", [
+        "ingest notes.txt",
+        "ingest /home/user/docs/lecture.pdf",
+        "ingest   some_file.md",
+        "INGEST notes.txt",          # case-insensitive
+    ])
+    def test_ingest_routes_to_knowledge_domain(self, router: IntentRouter, text: str) -> None:
+        result = router.route(text)
+        assert result.domain is Domain.KNOWLEDGE, (
+            f"Expected Domain.KNOWLEDGE for {text!r}, got {result.domain}"
+        )
+
+    @pytest.mark.parametrize("text", [
+        "ingest notes.txt",
+        "ingest /home/user/docs/lecture.pdf",
+    ])
+    def test_ingest_routes_to_single_agent(self, router: IntentRouter, text: str) -> None:
+        result = router.route(text)
+        assert result.category is IntentCategory.SINGLE_AGENT, (
+            f"Expected SINGLE_AGENT for {text!r}, got {result.category}"
+        )
+
+    def test_ingest_matched_rule_is_knowledge(self, router: IntentRouter) -> None:
+        result = router.route("ingest notes.txt")
+        assert result.matched_rule.startswith("knowledge:"), (
+            f"Expected matched_rule starting with 'knowledge:', got {result.matched_rule!r}"
+        )
+
+    def test_ingest_no_path_routes_to_knowledge(self, router: IntentRouter) -> None:
+        """Bare 'ingest' (no path) still goes to KnowledgeAgent for error handling."""
+        result = router.route("ingest")
+        assert result.domain is Domain.KNOWLEDGE
+        assert result.category is IntentCategory.SINGLE_AGENT
+
+    @pytest.mark.parametrize("text", [
+        "search knowledge base for eigenvalues",
+        "knowledge base",
+        "find in my notes",
+        "find in notes",
+        "look up integration by parts",
+        "lookup cosets",
+        "retrieve from notes",
+        "retrieve from my knowledge",
+    ])
+    def test_knowledge_queries_route_to_knowledge_domain(
+        self, router: IntentRouter, text: str
+    ) -> None:
+        result = router.route(text)
+        assert result.domain is Domain.KNOWLEDGE, (
+            f"Expected Domain.KNOWLEDGE for {text!r}, got {result.domain}"
+        )
+        assert result.category is IntentCategory.SINGLE_AGENT
+
+    def test_knowledge_routing_confidence_is_high(self, router: IntentRouter) -> None:
+        """Knowledge rules must fire at keyword-match confidence (0.92)."""
+        result = router.route("ingest notes.txt")
+        assert result.confidence >= 0.90
+
+    def test_non_knowledge_input_does_not_route_to_knowledge(
+        self, router: IntentRouter
+    ) -> None:
+        """A plain question must not be mis-classified as KNOWLEDGE."""
+        result = router.route("explain eigenvalues")
+        assert result.domain is not Domain.KNOWLEDGE
+
+
+class TestCodingKeywordWordBoundary:
+    """
+    Coding-domain keywords that are substrings of other words must not
+    trigger a false CODING classification.
+
+    Regression for: "What is the secret codename in my notes?" being
+    mis-classified as Domain.CODING because "code" matched inside "codename".
+    """
+
+    @pytest.mark.parametrize("text", [
+        "What is the secret codename in my notes?",
+        "decode this message",
+        "encode the payload",
+        "the barcode scanner failed",
+        "search my notes for codename",
+    ])
+    def test_code_substring_does_not_trigger_coding_domain(
+        self, router: IntentRouter, text: str
+    ) -> None:
+        result = router.route(text)
+        assert result.domain is not Domain.CODING, (
+            f"Expected NOT Domain.CODING for {text!r} but got {result.domain}"
+        )
+
+    @pytest.mark.parametrize("text", [
+        "debug my python code",
+        "write some python code",
+        "explain this code",
+        "the code is broken",
+    ])
+    def test_standalone_code_word_still_triggers_coding_domain(
+        self, router: IntentRouter, text: str
+    ) -> None:
+        """The word 'code' alone (with word boundaries) must still → CODING."""
+        result = router.route(text)
+        assert result.domain is Domain.CODING, (
+            f"Expected Domain.CODING for {text!r} but got {result.domain}"
+        )
+
+
+class TestNaturalLanguageNotesRouting:
+    """
+    Natural-language queries referencing the user's notes must route to
+    SINGLE_AGENT + Domain.KNOWLEDGE so KnowledgeAgent handles them.
+
+    Regression for: "What is the secret codename in my notes?" falling
+    through to the raw LLM because no _KNOWLEDGE_RULES pattern matched.
+    """
+
+    @pytest.mark.parametrize("text", [
+        "What is the secret codename in my notes?",
+        "What did I write in my notes about France?",
+        "is there anything in my notes about eigenvalues?",
+        "search my notes for the meeting agenda",
+        "search notes for project alpha",
+    ])
+    def test_notes_query_routes_to_knowledge(
+        self, router: IntentRouter, text: str
+    ) -> None:
+        result = router.route(text)
+        assert result.domain is Domain.KNOWLEDGE, (
+            f"Expected Domain.KNOWLEDGE for {text!r}, got {result.domain}"
+        )
+        assert result.category is IntentCategory.SINGLE_AGENT
+
+    @pytest.mark.parametrize("text", [
+        "What is the secret codename in my notes?",
+        "search my notes for codename",
+        "find in my notes: France",
+        "what is in my notes about Paris?",
+    ])
+    def test_notes_query_matched_rule_is_knowledge(
+        self, router: IntentRouter, text: str
+    ) -> None:
+        result = router.route(text)
+        assert result.matched_rule.startswith("knowledge:"), (
+            f"Expected rule starting with 'knowledge:' for {text!r}, "
+            f"got {result.matched_rule!r}"
+        )
+
+
+class TestFileReferenceRouting:
+    """
+    Queries that reference indexed files/documents by generic terms
+    ("mentioned in the file", "in the document", "from the notes") must
+    route to SINGLE_AGENT + Domain.KNOWLEDGE.
+
+    Regression for: "What are the projects mentioned in the md file?"
+    routing to Domain.GENERAL because no _KNOWLEDGE_RULES pattern matched
+    file-reference language, causing the raw LLM to answer without context.
+    """
+
+    @pytest.mark.parametrize("text", [
+        "What are the projects mentioned in the md file?",
+        "What is mentioned in the document?",
+        "What topics are mentioned in my notes?",
+        "What is in the file?",
+        "What is in the document?",
+        "from the file, list all items",
+        "from the document, what is the summary?",
+        "according to my notes, what is the plan?",
+    ])
+    def test_file_reference_routes_to_knowledge(
+        self, router: IntentRouter, text: str
+    ) -> None:
+        result = router.route(text)
+        assert result.domain is Domain.KNOWLEDGE, (
+            f"Expected Domain.KNOWLEDGE for {text!r}, got {result.domain}"
+        )
+        assert result.category is IntentCategory.SINGLE_AGENT
+
+    @pytest.mark.parametrize("text", [
+        "What are the projects mentioned in the md file?",
+        "What is in the file?",
+        "from the document, give me the list",
+    ])
+    def test_file_reference_rule_is_knowledge_prefixed(
+        self, router: IntentRouter, text: str
+    ) -> None:
+        result = router.route(text)
+        assert result.matched_rule.startswith("knowledge:"), (
+            f"Expected rule starting with 'knowledge:' for {text!r}, "
+            f"got {result.matched_rule!r}"
+        )
+
+    @pytest.mark.parametrize("text", [
+        "What is machine learning?",
+        "explain eigenvalues",
+        "build a study plan",
+        "debug my python code",
+    ])
+    def test_generic_questions_do_not_route_to_knowledge(
+        self, router: IntentRouter, text: str
+    ) -> None:
+        """Non-file-reference questions must not be mis-classified as KNOWLEDGE."""
+        result = router.route(text)
+        assert result.domain is not Domain.KNOWLEDGE, (
+            f"Expected NOT Domain.KNOWLEDGE for {text!r} but got {result.domain}"
+        )

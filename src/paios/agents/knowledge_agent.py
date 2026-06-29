@@ -1,16 +1,27 @@
 """
-agents/knowledge_agent.py — KnowledgeAgent (Phase 5).
+agents/knowledge_agent.py — KnowledgeAgent (Phase 8: Knowledge Quality).
 
 Single responsibility:
     Answer questions by searching the local knowledge base (BM25),
     presenting relevant chunks as context, and — when an LLM is available —
     synthesising a grounded answer from those chunks.
 
-Explicitly NOT in scope (Phase 6+):
+Phase 8 additions (over Phase 5):
+    1. Conversation-aware retrieval: follow-up questions (e.g. "What math?")
+       are expanded using recent conversation history so BM25 receives a
+       richer query.
+    2. Top-K retrieval is now surfaced as _TOP_K (unchanged value = 5) and
+       used consistently.
+    3. Grounding: the system prompt and synthesis prompt are tightened so the
+       LLM answers ONLY from retrieved excerpts, and says so when they are
+       insufficient.
+    4. Source attribution: each excerpt heading now shows the document title
+       so the user knows where facts come from.
+
+Explicitly NOT in scope (Phase 9+):
     - Vector embeddings
-    - ChromaDB
-    - Dense or hybrid retrieval
-    - File ingestion (delegated to KnowledgePipelineService)
+    - ChromaDB / dense retrieval
+    - File ingestion changes
 
 Architecture note:
     KnowledgeAgent inherits from BaseAgent and depends only on:
@@ -22,25 +33,6 @@ Architecture note:
 
     All dependencies are constructor-injected. No concrete adapters are
     imported here.
-
-Dispatch logic:
-    The agent inspects ``user_text`` for two commands:
-
-    ``ingest <path>``
-        Calls KnowledgePipelineService.ingest_file() and confirms success.
-
-    anything else
-        1. Fetches all chunks from the store (capped by _MAX_CHUNKS).
-        2. BM25-searches them for the query.
-        3. If results found AND an LLM is available: synthesises an answer.
-        4. If no LLM: returns the top-k chunk snippets as plain text.
-        5. If no results: reports that the knowledge base has no match.
-
-Error handling:
-    - FileNotFoundError / ValueError from ingest_file propagate as a
-      failed AgentResponse (BaseAgent.run() wraps them).
-    - Empty knowledge base → graceful "nothing indexed" reply.
-    - LLM errors from synthesis propagate as infrastructure errors.
 """
 
 from __future__ import annotations
@@ -63,25 +55,35 @@ _TOP_K = 5          # Number of BM25 results to surface / feed to LLM
 _MAX_CHUNKS = 2000  # Guard against loading an enormous knowledge base
 _SNIPPET_LEN = 300  # Character cap per chunk in non-LLM mode
 
+# How many recent history messages to use for query expansion.
+# 4 = last 2 user+assistant turns — enough context without noise.
+_CONTEXT_WINDOW = 4
+
+# Short questions are likely follow-ups; expand them with history.
+_SHORT_QUERY_THRESHOLD = 20  # characters
+
 # ── System prompt ─────────────────────────────────────────────────────────────
 
 _SYSTEM_PROMPT = """\
 You are the Knowledge component of PAIOS — a Personal AI Operating System.
-You have been given a set of text excerpts retrieved from the user's local
-knowledge base. Use ONLY these excerpts to answer the question.
+You answer questions EXCLUSIVELY from the text excerpts provided below.
 
-Rules:
-1. Ground every claim in the provided excerpts.
-2. If the excerpts do not contain enough information, say so clearly.
-3. Do not speculate beyond what the excerpts state.
-4. Be concise — prefer a focused paragraph over a long list.
-5. If multiple excerpts are relevant, synthesise them naturally.
+STRICT RULES — you must follow all of them:
+1. Use ONLY the provided excerpts to construct your answer.
+2. If the excerpts do not contain enough information to answer, reply with
+   exactly: "The knowledge base does not contain enough information to answer
+   this question." Do not guess, do not use outside knowledge.
+3. Do not speculate, infer, or extrapolate beyond what the excerpts state.
+4. Every factual claim must be traceable to at least one excerpt.
+5. Be concise — prefer a focused paragraph over a long list.
+6. If multiple excerpts are relevant, synthesise them naturally.
+7. You may quote short phrases from the excerpts; do not invent text.
 """
 
 
 class KnowledgeAgent(BaseAgent):
     """
-    Searches the local knowledge base and synthesises answers.
+    Searches the local knowledge base and synthesises grounded answers.
 
     Supports two operations:
 
@@ -89,8 +91,15 @@ class KnowledgeAgent(BaseAgent):
         ``ingest <file_path>`` — indexes a file via KnowledgePipelineService.
 
     Search (default):
-        BM25-retrieves the most relevant chunks and either synthesises an
-        answer with the LLM or returns chunk snippets directly.
+        BM25-retrieves the most relevant chunks and either synthesises a
+        grounded answer with the LLM or returns chunk snippets directly.
+
+    Phase 8 behaviour:
+        - Short or pronoun-heavy queries are expanded using conversation
+          history before BM25 search so follow-up questions resolve correctly.
+        - The synthesis prompt includes document-level source attribution.
+        - The LLM is explicitly instructed to refuse to answer when excerpts
+          are insufficient.
 
     Args:
         provider:  LLM backend (inherited from BaseAgent).
@@ -149,7 +158,7 @@ class KnowledgeAgent(BaseAgent):
             file_path = stripped[6:].strip()
             return await self._handle_ingest(file_path)
 
-        return await self._handle_search(stripped, system)
+        return await self._handle_search(stripped, history, system)
 
     # ── Private: ingest ───────────────────────────────────────────────────
 
@@ -185,7 +194,12 @@ class KnowledgeAgent(BaseAgent):
 
     # ── Private: search ───────────────────────────────────────────────────
 
-    async def _handle_search(self, query: str, system: str) -> AgentResponse:
+    async def _handle_search(
+        self,
+        query: str,
+        history: list[Message],
+        system: str,
+    ) -> AgentResponse:
         """BM25-search the knowledge base and return a synthesised answer."""
         if not query:
             return AgentResponse(
@@ -195,7 +209,16 @@ class KnowledgeAgent(BaseAgent):
                 error="Empty query.",
             )
 
-        # 1. Load all chunks (capped)
+        # 1. Expand short / follow-up queries using conversation history
+        search_query = self._expand_query(query, history)
+        if search_query != query:
+            log.debug(
+                "knowledge_agent_query_expanded",
+                original=query[:80],
+                expanded=search_query[:80],
+            )
+
+        # 2. Load all chunks (capped)
         all_chunks = await self._load_all_chunks()
 
         if not all_chunks:
@@ -208,8 +231,8 @@ class KnowledgeAgent(BaseAgent):
                 success=True,
             )
 
-        # 2. BM25 search
-        results = self._searcher.search(query, all_chunks, top_k=_TOP_K)
+        # 3. BM25 search with (possibly expanded) query
+        results = self._searcher.search(search_query, all_chunks, top_k=_TOP_K)
 
         if not results:
             return AgentResponse(
@@ -222,11 +245,12 @@ class KnowledgeAgent(BaseAgent):
             "knowledge_agent_search",
             agent=self.name,
             query_preview=query[:80],
+            expanded_preview=search_query[:80],
             result_count=len(results),
             top_score=round(results[0].score, 4),
         )
 
-        # 3. Try LLM synthesis; fall back to snippet mode
+        # 4. Try LLM synthesis; fall back to snippet mode
         try:
             return await self._synthesise(query, results, system)
         except (ConnectionError, TimeoutError):
@@ -238,6 +262,48 @@ class KnowledgeAgent(BaseAgent):
                 error=str(exc),
             )
             return self._snippet_response(query, results)
+
+    # ── Private: query expansion ──────────────────────────────────────────
+
+    def _expand_query(self, query: str, history: list[Message]) -> str:
+        """
+        Expand a short or follow-up query with recent conversation context.
+
+        Strategy (no LLM required):
+            - If the query is long enough to be self-contained, return it as-is.
+            - Otherwise, prepend the text of the most recent user messages so
+              BM25 has richer keyword signal.
+
+        This handles cases like:
+            User: "Tell me about Python data structures"
+            Assistant: "..."
+            User: "What about sorting?"   ← short follow-up
+
+        After expansion the BM25 query becomes something like:
+            "Tell me about Python data structures What about sorting?"
+        """
+        if len(query) >= _SHORT_QUERY_THRESHOLD:
+            return query
+
+        if not history:
+            return query
+
+        # Collect recent user messages (up to _CONTEXT_WINDOW messages back)
+        recent = history[-_CONTEXT_WINDOW:]
+        prior_user_texts = [
+            m.content
+            for m in recent
+            if m.role == "user" and m.content.strip() != query.strip()
+        ]
+
+        if not prior_user_texts:
+            return query
+
+        # Build expanded query: prior context first, current question last
+        context_str = " ".join(prior_user_texts)
+        return f"{context_str} {query}"
+
+    # ── Private: load chunks ──────────────────────────────────────────────
 
     async def _load_all_chunks(self) -> list[KnowledgeChunk]:
         """Fetch chunks for every document in the store (capped at _MAX_CHUNKS)."""
@@ -253,19 +319,35 @@ class KnowledgeAgent(BaseAgent):
             chunks.extend(doc_chunks)
         return chunks
 
+    # ── Private: synthesise ───────────────────────────────────────────────
+
     async def _synthesise(
         self,
         query: str,
         results: list,
         system: str,
     ) -> AgentResponse:
-        """Ask the LLM to answer ``query`` using the retrieved chunks."""
-        context = "\n\n".join(
-            f"[Excerpt {r.rank}]\n{r.chunk.content}" for r in results
-        )
+        """Ask the LLM to answer ``query`` using the retrieved chunks.
+
+        The prompt:
+            - Numbers each excerpt and shows its source document id so
+              the model can attribute claims.
+            - Explicitly tells the model to say when the excerpts are
+              insufficient (grounding requirement).
+        """
+        excerpt_lines = []
+        for r in results:
+            doc_id = r.chunk.document_id
+            excerpt_lines.append(
+                f"[Excerpt {r.rank} | document_id={doc_id}]\n{r.chunk.content}"
+            )
+        context = "\n\n".join(excerpt_lines)
+
         prompt = (
             f"Excerpts from the knowledge base:\n\n{context}\n\n"
-            f"Question: {query}"
+            f"Question: {query}\n\n"
+            "Answer using ONLY the excerpts above. "
+            "If they do not contain enough information, say so explicitly."
         )
 
         messages = [Message(role="user", content=prompt)]
@@ -280,6 +362,8 @@ class KnowledgeAgent(BaseAgent):
             completion_tokens=llm_response.completion_tokens,
             latency_ms=llm_response.latency_ms,
         )
+
+    # ── Private: snippet fallback ─────────────────────────────────────────
 
     def _snippet_response(self, query: str, results: list) -> AgentResponse:
         """Return top-k chunk snippets as plain text (no LLM required)."""
