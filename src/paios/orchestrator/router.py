@@ -32,6 +32,7 @@ class Domain(Enum):
     SYSTEM = "system"
     CODING = "coding"
     GENERAL = "general"
+    KNOWLEDGE = "knowledge"
 
 
 @dataclass

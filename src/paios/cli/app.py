@@ -117,22 +117,39 @@ def print_help() -> None:
 
 # ── Component wiring ──────────────────────────────────────────────────────────
 
-def build_orchestrator():
+async def build_orchestrator():
     """
     Construct and return a fully-wired Orchestrator.
 
+    This coroutine is async because the KnowledgeStore adapter requires
+    ``await initialise()`` to create its database schema before use.
+
     Wiring order:
-        1. LLM provider  (shared between Orchestrator and PlannerAgent)
-        2. ToolRegistry  — all five Phase-3 tools registered
-        3. TaskExecutor  — receives the registry
-        4. PlannerAgent  — receives the LLM provider
-        5. Orchestrator  — receives provider + planner + executor
+        1. LLM provider      (shared between Orchestrator, PlannerAgent,
+                               and KnowledgeAgent)
+        2. ToolRegistry      — all five Phase-3 tools registered
+        3. TaskExecutor      — receives the registry
+        4. PlannerAgent      — receives the LLM provider
+        5. KnowledgeStore    — real adapter, fully initialised via await
+        6. KnowledgeAgent    — receives provider + pipeline + store + searcher;
+                               pipeline and agent share the same store instance
+        7. AgentRegistry     — KnowledgeAgent registered for Domain.KNOWLEDGE
+        8. Orchestrator      — receives provider + planner + executor +
+                               agent_registry
 
     All dependencies are injected; no globals are modified.
     Suitable for use in production startup and in unit tests (pass fakes instead).
     """
+    from paios.agents.knowledge_agent import KnowledgeAgent
     from paios.agents.planner import PlannerAgent
+    from paios.adapters.chunker.factory import get_chunker
+    from paios.adapters.ingester.factory import get_ingester
+    from paios.adapters.knowledge.factory import get_knowledge_adapter
+    from paios.adapters.searcher.factory import get_searcher
+    from paios.core.services.knowledge_pipeline import KnowledgePipelineService
+    from paios.orchestrator.agent_registry import AgentRegistry
     from paios.orchestrator.orchestrator import Orchestrator
+    from paios.orchestrator.router import Domain
     from paios.orchestrator.task_executor import TaskExecutor
     from paios.tools.calculator import CalculatorTool
     from paios.tools.clipboard import ClipboardTool
@@ -143,6 +160,7 @@ def build_orchestrator():
 
     provider = get_llm_provider()
 
+    # ── Tool layer ────────────────────────────────────────────────────────
     registry = ToolRegistry()
     registry.register(CalculatorTool())
     registry.register(FileTool())
@@ -153,10 +171,31 @@ def build_orchestrator():
     executor = TaskExecutor(registry=registry)
     planner = PlannerAgent(provider=provider)
 
+    # ── Knowledge layer ───────────────────────────────────────────────────
+    # get_knowledge_adapter() calls adapter.initialise() internally (async),
+    # so the returned store is fully ready — no placeholder needed.
+    store = await get_knowledge_adapter()
+    pipeline = KnowledgePipelineService(
+        ingester=get_ingester(),
+        chunker=get_chunker(),
+        store=store,
+    )
+    knowledge_agent = KnowledgeAgent(
+        provider=provider,
+        pipeline=pipeline,
+        store=store,
+        searcher=get_searcher(),
+    )
+
+    # ── Agent registry ────────────────────────────────────────────────────
+    agent_registry = AgentRegistry()
+    agent_registry.register(Domain.KNOWLEDGE, knowledge_agent)
+
     return Orchestrator(
         provider=provider,
         planner=planner,
         executor=executor,
+        registry=agent_registry,
     )
 
 
@@ -301,7 +340,7 @@ async def async_main() -> None:
     # the raw provider directly (Phase 1 chat path).  The orchestrator is
     # ready for the Router/intent-dispatch path that will replace the raw
     # provider call in a future phase.
-    orchestrator = build_orchestrator()
+    orchestrator = await build_orchestrator()
     log.info(
         "orchestrator_wired",
         planner=type(orchestrator._planner).__name__,
