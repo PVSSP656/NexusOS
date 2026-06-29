@@ -115,6 +115,51 @@ def print_help() -> None:
     console.print()
 
 
+# ── Component wiring ──────────────────────────────────────────────────────────
+
+def build_orchestrator():
+    """
+    Construct and return a fully-wired Orchestrator.
+
+    Wiring order:
+        1. LLM provider  (shared between Orchestrator and PlannerAgent)
+        2. ToolRegistry  — all five Phase-3 tools registered
+        3. TaskExecutor  — receives the registry
+        4. PlannerAgent  — receives the LLM provider
+        5. Orchestrator  — receives provider + planner + executor
+
+    All dependencies are injected; no globals are modified.
+    Suitable for use in production startup and in unit tests (pass fakes instead).
+    """
+    from paios.agents.planner import PlannerAgent
+    from paios.orchestrator.orchestrator import Orchestrator
+    from paios.orchestrator.task_executor import TaskExecutor
+    from paios.tools.calculator import CalculatorTool
+    from paios.tools.clipboard import ClipboardTool
+    from paios.tools.file import FileTool
+    from paios.tools.registry import ToolRegistry
+    from paios.tools.system import SystemTool
+    from paios.tools.timer import TimerTool
+
+    provider = get_llm_provider()
+
+    registry = ToolRegistry()
+    registry.register(CalculatorTool())
+    registry.register(FileTool())
+    registry.register(TimerTool())
+    registry.register(ClipboardTool())
+    registry.register(SystemTool())
+
+    executor = TaskExecutor(registry=registry)
+    planner = PlannerAgent(provider=provider)
+
+    return Orchestrator(
+        provider=provider,
+        planner=planner,
+        executor=executor,
+    )
+
+
 async def chat_loop() -> None:
     """
     Main async chat loop.
@@ -250,6 +295,18 @@ async def async_main() -> None:
             "[yellow]Warning:[/yellow] Running in offline mode. "
             "LLM calls will fail until LM Studio is available.\n"
         )
+
+    # Wire the full component graph — planner + executor + orchestrator.
+    # The orchestrator is constructed here but the chat loop currently uses
+    # the raw provider directly (Phase 1 chat path).  The orchestrator is
+    # ready for the Router/intent-dispatch path that will replace the raw
+    # provider call in a future phase.
+    orchestrator = build_orchestrator()
+    log.info(
+        "orchestrator_wired",
+        planner=type(orchestrator._planner).__name__,
+        executor=type(orchestrator._executor).__name__,
+    )
 
     await chat_loop()
 
