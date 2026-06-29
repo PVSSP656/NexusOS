@@ -337,7 +337,7 @@ class SQLiteMemoryAdapter(MemoryPort):
 
         Returns 0 if there is no activity today or yesterday.
         """
-        today = datetime.date.today()
+        today = _utc_now().date()
         window_start = today - datetime.timedelta(days=_STREAK_WINDOW_DAYS)
 
         async with self._session_factory() as session:
