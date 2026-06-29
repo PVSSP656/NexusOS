@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 from paios.core.ports.llm_provider import LLMProvider, LLMResponse, Message
 from paios.core.ports.memory import MemoryPort
 from paios.observability.logger import get_logger, new_correlation_id
+from paios.orchestrator.agent_registry import AgentRegistry
 from paios.orchestrator.router import Domain, IntentCategory, RoutedRequest
 
 if TYPE_CHECKING:
@@ -111,6 +112,7 @@ class Orchestrator:
         planner: "PlannerAgent | None" = None,
         executor: "TaskExecutor | None" = None,
         memory: MemoryPort | None = None,
+        registry: AgentRegistry | None = None,
     ) -> None:
         """
         Args:
@@ -126,17 +128,24 @@ class Orchestrator:
                       exposes memory to future phases (e.g. DIRECT_QUERY
                       short-circuit for streak/progress queries). When absent,
                       all memory-dependent features are silently skipped.
+            registry: Optional ``AgentRegistry``. When provided, SINGLE_AGENT
+                      requests are dispatched to the registered specialist agent
+                      for the request's domain. When absent (or when no agent
+                      is registered for the domain), falls back to a direct LLM
+                      call — preserving backward compatibility.
         """
         self._provider = provider
         self._planner = planner
         self._executor = executor
         self._memory = memory
+        self._registry = registry
         log.info(
             "orchestrator_init",
             provider=type(provider).__name__,
             planner=type(planner).__name__ if planner is not None else None,
             executor=type(executor).__name__ if executor is not None else None,
             memory=type(memory).__name__ if memory is not None else None,
+            registry=type(registry).__name__ if registry is not None else None,
         )
 
     # ── Public API ────────────────────────────────────────────────────────
@@ -213,10 +222,34 @@ class Orchestrator:
         """
         SINGLE_AGENT execution path.
 
-        Phase 2: one LLM call, no agent wrapper.
-        Phase 5+: will select and run the appropriate specialist agent.
+        If a registry is present and has an agent for the request's domain,
+        delegates to that agent. Otherwise falls back to a direct LLM call,
+        preserving backward compatibility.
         """
         log.debug("dispatch_single_agent", domain=request.domain.value)
+
+        if self._registry is not None and self._registry.has(request.domain):
+            agent = self._registry.get(request.domain)
+            agent_response = await agent.run(
+                user_text=request.text,
+                history=messages,
+                system=system,
+            )
+            log.debug(
+                "agent_dispatch_complete",
+                agent=agent.name,
+                success=agent_response.success,
+            )
+            return OrchestratorResponse(
+                content=agent_response.content,
+                category=request.category,
+                domain=request.domain,
+                routed_by=request.matched_rule,
+                model=agent_response.model,
+                total_tokens=agent_response.total_tokens or None,
+                latency_ms=agent_response.latency_ms or None,
+            )
+
         return await self._call_provider(request, messages, system)
 
     async def _handle_multi_step(
