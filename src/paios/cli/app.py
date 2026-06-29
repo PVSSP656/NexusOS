@@ -8,6 +8,12 @@ Provides:
   - Structured logging from the first message (FR-C-07)
   - Correlation ID per request (FR-C-07)
 
+Architecture note (v0.8+):
+  All user messages are now routed through the Orchestrator instead of
+  calling the LLM provider directly.  The Router classifies each message
+  into DIRECT_QUERY / SINGLE_AGENT / MULTI_STEP and the Orchestrator
+  dispatches accordingly.  Slash commands bypass this path entirely.
+
 Run with:  python -m paios.cli.app
 Or:        paios   (if installed via pip)
 """
@@ -199,24 +205,29 @@ async def build_orchestrator():
     )
 
 
-async def chat_loop() -> None:
+async def chat_loop(orchestrator) -> None:
     """
     Main async chat loop.
+
+    Each user message is classified by the Router and dispatched through
+    the Orchestrator rather than calling the LLM provider directly.
+    Slash commands bypass the Orchestrator entirely.
 
     Each user input gets a fresh correlation ID for tracing.
     Conversation history is managed by ConversationHistory with a
     configurable rolling window.
     """
+    from paios.orchestrator.router import Router
+
     cfg = get_settings()
-    provider = get_llm_provider()
+    router = Router()
 
     history = ConversationHistory(max_turns=cfg.llm_behaviour.context_window_turns)
-    history.set_system(
-        _SYSTEM_PROMPT_TEMPLATE.format(
-            user_name=cfg.app.user_name,
-            model=cfg.llm.model,
-        )
+    system = _SYSTEM_PROMPT_TEMPLATE.format(
+        user_name=cfg.app.user_name,
+        model=cfg.llm.model,
     )
+    history.set_system(system)
 
     audit.session_start(user=cfg.app.user_name)
     turns = 0
@@ -260,40 +271,52 @@ async def chat_loop() -> None:
                 console.print(f"[yellow]Unknown command: {cmd}. Type /help.[/yellow]")
                 continue
 
-        # ── LLM call ─────────────────────────────────────────────────────────
+        # ── Orchestrator path ─────────────────────────────────────────────────
         cid = new_correlation_id()
         log.info("user_input", text=user_input[:200], correlation_id=cid)
 
         history.add_user(user_input)
 
         try:
+            request = router.route(user_input)
+            log.info(
+                "router_classified",
+                category=request.category.value,
+                domain=request.domain.value,
+                matched_rule=request.matched_rule,
+                correlation_id=cid,
+            )
+
             with console.status("[dim]Thinking...[/dim]", spinner="dots"):
-                response = await provider.complete(
+                response = await orchestrator.handle(
+                    request=request,
                     messages=history.messages,
-                    agent="cli",
+                    system=system,
                 )
 
             history.add_assistant(response.content)
             turns += 1
 
-            # Pretty print the response
             console.print(f"\n[bold blue]PAIOS[/bold blue]")
             console.print(response.content)
-            console.print(
-                f"\n[dim]({response.total_tokens} tokens · "
-                f"{response.latency_ms:.0f}ms · {response.model})[/dim]"
-            )
+            if response.used_llm:
+                console.print(
+                    f"\n[dim]({response.total_tokens} tokens · "
+                    f"{response.latency_ms:.0f}ms · {response.model})[/dim]"
+                )
 
             log.info(
                 "assistant_response",
                 turns=turns,
+                category=request.category.value,
+                domain=request.domain.value,
+                used_llm=response.used_llm,
                 total_tokens=response.total_tokens,
-                latency_ms=round(response.latency_ms, 1),
+                latency_ms=round(response.latency_ms, 1) if response.latency_ms else None,
             )
 
         except ConnectionError as exc:
             console.print(f"\n[red]Connection Error:[/red] {exc}")
-            # Remove the user message we added — the turn didn't complete
             if history.messages:
                 history.messages.pop()
         except TimeoutError as exc:
@@ -347,7 +370,7 @@ async def async_main() -> None:
         executor=type(orchestrator._executor).__name__,
     )
 
-    await chat_loop()
+    await chat_loop(orchestrator)
 
 
 def main() -> None:

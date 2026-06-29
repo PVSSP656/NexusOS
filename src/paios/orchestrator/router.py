@@ -285,3 +285,8 @@ class IntentRouter:
             params["phase"] = m.group(1)
 
         return params
+# ── Public alias ──────────────────────────────────────────────────────────────
+# Router is the public name used by the CLI.
+# IntentRouter remains the canonical implementation.
+
+Router = IntentRouter
