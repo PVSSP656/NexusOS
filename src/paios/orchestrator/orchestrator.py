@@ -4,32 +4,34 @@ orchestrator/orchestrator.py — PAIOS Orchestrator (Module 2.2).
 The central coordinator between the Router and all future execution layers.
 Every user request flows through here after the Router has classified it.
 
-Responsibilities in Phase 2:
+Responsibilities:
     - Accept a RoutedRequest + conversation history
     - Dispatch to the correct execution path based on IntentCategory
+    - If PlannerAgent + TaskExecutor are both injected, use them for MULTI_STEP
     - Return an OrchestratorResponse in all cases
-
-Explicitly NOT in scope for this phase:
-    - Memory / SQLite
-    - Tools or tool registry
-    - Agents / agent runner
-    - Planner / task decomposition
-    - RAG / document retrieval
 
 Architecture note:
     The Orchestrator depends only on the LLMProvider abstract interface
     (core/ports/llm_provider.py). No concrete imports from adapters/.
     This satisfies FR-C-02 (swappable LLM) and FR-C-03 (all requests
     route through this layer before any LLM call).
+
+    PlannerAgent and TaskExecutor are optional injected dependencies.
+    When absent the existing placeholder behaviour is preserved exactly.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from paios.core.ports.llm_provider import LLMProvider, LLMResponse, Message
 from paios.observability.logger import get_logger, new_correlation_id
 from paios.orchestrator.router import Domain, IntentCategory, RoutedRequest
+
+if TYPE_CHECKING:
+    from paios.agents.planner import PlannerAgent
+    from paios.orchestrator.task_executor import TaskExecutor
 
 log = get_logger(__name__)
 
@@ -75,23 +77,50 @@ class Orchestrator:
 
     All dependencies are injected — no globals, fully testable in isolation.
 
-    Usage::
+    Usage (minimal — Phase 1/2 compatible)::
 
         from paios.adapters.llm.factory import get_llm_provider
         from paios.orchestrator.orchestrator import Orchestrator
 
         orchestrator = Orchestrator(provider=get_llm_provider())
         response = await orchestrator.handle(request, messages, system)
+
+    Usage (with planner + executor — Phase 3.5+)::
+
+        orchestrator = Orchestrator(
+            provider=get_llm_provider(),
+            planner=PlannerAgent(provider=get_llm_provider()),
+            executor=TaskExecutor(registry=registry),
+        )
+        response = await orchestrator.handle(request, messages, system)
     """
 
-    def __init__(self, provider: LLMProvider) -> None:
+    def __init__(
+        self,
+        provider: LLMProvider,
+        planner: "PlannerAgent | None" = None,
+        executor: "TaskExecutor | None" = None,
+    ) -> None:
         """
         Args:
             provider: Any ``LLMProvider`` implementation. Inject a fake in
                       unit tests; inject the real one in production.
+            planner:  Optional ``PlannerAgent``. When provided (together with
+                      ``executor``), MULTI_STEP requests are fully executed.
+                      When absent the existing placeholder is returned.
+            executor: Optional ``TaskExecutor``. Must be provided together
+                      with ``planner`` to enable full execution. If only one
+                      of the two is supplied, the placeholder is used.
         """
         self._provider = provider
-        log.info("orchestrator_init", provider=type(provider).__name__)
+        self._planner = planner
+        self._executor = executor
+        log.info(
+            "orchestrator_init",
+            provider=type(provider).__name__,
+            planner=type(planner).__name__ if planner is not None else None,
+            executor=type(executor).__name__ if executor is not None else None,
+        )
 
     # ── Public API ────────────────────────────────────────────────────────
 
@@ -133,7 +162,7 @@ class Orchestrator:
             case IntentCategory.SINGLE_AGENT:
                 return await self._handle_single_agent(request, messages, system)
             case IntentCategory.MULTI_STEP:
-                return self._handle_multi_step(request)
+                return await self._handle_multi_step(request, messages, system)
             case _:  # pragma: no cover — exhaustive guard for future enum values
                 raise ValueError(
                     f"Unhandled IntentCategory: {request.category!r}. "
@@ -173,24 +202,82 @@ class Orchestrator:
         log.debug("dispatch_single_agent", domain=request.domain.value)
         return await self._call_provider(request, messages, system)
 
-    def _handle_multi_step(self, request: RoutedRequest) -> OrchestratorResponse:
+    async def _handle_multi_step(
+        self,
+        request: RoutedRequest,
+        messages: list[Message],
+        system: str,
+    ) -> OrchestratorResponse:
         """
         MULTI_STEP execution path.
 
-        Phase 2: returns a placeholder — the Planner is not built yet.
-        Phase 3+: will decompose the request into a task sequence via the
-                  Planner and delegate each task to the appropriate agent.
+        When both PlannerAgent and TaskExecutor are injected:
+            1. PlannerAgent.run() produces an AgentResponse whose ``.plan``
+               field is a TaskPlan.
+            2. TaskExecutor.execute() runs every task in the plan.
+            3. A deterministic textual summary is built from the completed
+               plan — no second LLM call.
+
+        When either dependency is missing the original placeholder is returned,
+        preserving full backward compatibility.
         """
+        if self._planner is None or self._executor is None:
+            # Fallback: one or both dependencies not yet wired.
+            log.info(
+                "dispatch_multi_step_placeholder",
+                matched_rule=request.matched_rule,
+            )
+            return OrchestratorResponse(
+                content=_MULTI_STEP_PLACEHOLDER,
+                category=request.category,
+                domain=request.domain,
+                routed_by=request.matched_rule,
+                # model / total_tokens / latency_ms intentionally None
+            )
+
         log.info(
-            "dispatch_multi_step_placeholder",
+            "dispatch_multi_step_full",
             matched_rule=request.matched_rule,
         )
+
+        # Step 1 — Plan
+        agent_response = await self._planner.run(
+            user_text=request.text,
+            history=messages,
+            system=system,
+        )
+
+        if not agent_response.success or agent_response.plan is None:
+            # Planner failed or produced no plan; return a graceful message.
+            log.warning(
+                "planner_failed_or_no_plan",
+                success=agent_response.success,
+                has_plan=agent_response.plan is not None,
+                error=agent_response.error,
+            )
+            content = (
+                agent_response.error
+                if agent_response.error
+                else "Planner did not produce a task plan."
+            )
+            return OrchestratorResponse(
+                content=content,
+                category=request.category,
+                domain=request.domain,
+                routed_by=request.matched_rule,
+            )
+
+        # Step 2 — Execute
+        completed_plan = self._executor.execute(agent_response.plan)
+
+        # Step 3 — Deterministic summary (no LLM call)
+        content = self._summarise_plan(completed_plan)
+
         return OrchestratorResponse(
-            content=_MULTI_STEP_PLACEHOLDER,
+            content=content,
             category=request.category,
             domain=request.domain,
             routed_by=request.matched_rule,
-            # model / total_tokens / latency_ms intentionally None — no LLM used
         )
 
     # ── Private helpers ───────────────────────────────────────────────────
@@ -227,6 +314,51 @@ class Orchestrator:
             latency_ms=llm_response.latency_ms,
         )
 
+    @staticmethod
+    def _summarise_plan(plan: "TaskPlan") -> str:  # type: ignore[name-defined]  # noqa: F821
+        """
+        Build a deterministic human-readable summary of a completed TaskPlan.
+
+        No LLM call is made. The summary lists each task, its status, and
+        (where available) a short preview of its output or error.
+
+        Args:
+            plan: A fully-executed TaskPlan (all tasks COMPLETED/FAILED/SKIPPED).
+
+        Returns:
+            A multi-line string suitable for use as OrchestratorResponse.content.
+        """
+        from paios.core.domain.agent import TaskStatus
+
+        lines: list[str] = [
+            f"Completed {plan.task_count} task(s) for: {plan.original_request!r}",
+            "",
+        ]
+        for task in plan.tasks:
+            status_label = task.status.value.upper()
+            if task.status is TaskStatus.COMPLETED:
+                preview = ""
+                if task.result is not None:
+                    raw = str(task.result.output) if hasattr(task.result, "output") else str(task.result)
+                    preview = f" — {raw[:80]}" if raw else ""
+                lines.append(f"  [{status_label}] {task.task_id}: {task.description}{preview}")
+            elif task.status is TaskStatus.FAILED:
+                error_preview = f" — {task.error[:80]}" if task.error else ""
+                lines.append(f"  [{status_label}] {task.task_id}: {task.description}{error_preview}")
+            else:
+                lines.append(f"  [{status_label}] {task.task_id}: {task.description}")
+
+        completed = sum(1 for t in plan.tasks if t.is_completed())
+        failed = sum(1 for t in plan.tasks if t.is_failed())
+        skipped = sum(
+            1 for t in plan.tasks if t.status is TaskStatus.SKIPPED
+        )
+        lines.append("")
+        lines.append(
+            f"Summary: {completed} completed, {failed} failed, {skipped} skipped."
+        )
+        return "\n".join(lines)
+
 
 # ── Factory ───────────────────────────────────────────────────────────────────
 
@@ -236,6 +368,9 @@ def get_orchestrator() -> Orchestrator:
 
     Mirrors the factory pattern used in ``adapters/llm/factory.py``.
     Call this in production code; inject a fake provider in unit tests.
+
+    Note: PlannerAgent and TaskExecutor are not wired here by default.
+    Wire them explicitly when the full multi-step pipeline is ready.
     """
     from paios.adapters.llm.factory import get_llm_provider  # local import: avoids circular
 
