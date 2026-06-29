@@ -1,4 +1,4 @@
-# PAIOS — Personal AI Operating System
+# NexusOS — Personal AI Operating System
 
 > **Phase 1: Foundation** | Local · Offline · Model-Agnostic
 
