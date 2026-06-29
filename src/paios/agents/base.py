@@ -13,11 +13,12 @@ Architecture note:
     BaseAgent depends only on:
         - paios.core.ports.agent      (AgentPort interface)
         - paios.core.ports.llm_provider (LLMProvider interface + types)
+        - paios.core.ports.memory     (MemoryPort interface — optional)
         - paios.core.domain.agent     (AgentResponse)
         - paios.observability.logger  (logging infrastructure)
 
-    No concrete adapter imports are allowed here. The LLMProvider is
-    injected at construction time.
+    No concrete adapter imports are allowed here. The LLMProvider and
+    optional MemoryPort are injected at construction time.
 
 Subclassing contract:
     class MyAgent(BaseAgent):
@@ -47,6 +48,7 @@ from abc import abstractmethod
 from paios.core.domain.agent import AgentResponse
 from paios.core.ports.agent import AgentPort
 from paios.core.ports.llm_provider import LLMProvider, LLMResponse, Message
+from paios.core.ports.memory import MemoryPort
 from paios.observability.logger import audit, get_logger, get_correlation_id
 
 log = get_logger(__name__)
@@ -61,16 +63,28 @@ class BaseAgent(AgentPort):
     logging, error handling, audit trails — is handled here.
 
     Dependency injection:
-        The LLMProvider is required at construction time. Inject a fake
-        in unit tests; inject get_llm_provider() in production.
+        The LLMProvider is required at construction time. The MemoryPort
+        is optional — subclasses that need persistent memory receive it
+        here; those that do not are unaffected.
+        Inject fakes in unit tests; inject real adapters in production.
     """
 
-    def __init__(self, provider: LLMProvider) -> None:
+    def __init__(
+        self,
+        provider: LLMProvider,
+        memory: MemoryPort | None = None,
+    ) -> None:
         """
         Args:
             provider: The LLM backend this agent will call. Injected.
+            memory:   Optional MemoryPort. When provided, subclasses can
+                      call ``self._memory`` to read or write persistent
+                      memory without importing any concrete adapter.
+                      When absent, memory-dependent features should be
+                      silently skipped.
         """
         self._provider = provider
+        self._memory = memory
         log.info("agent_init", agent=self.name)
 
     # ── Abstract members that every subclass must define ──────────────────

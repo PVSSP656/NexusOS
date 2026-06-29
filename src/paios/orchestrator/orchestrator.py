@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from paios.core.ports.llm_provider import LLMProvider, LLMResponse, Message
+from paios.core.ports.memory import MemoryPort
 from paios.observability.logger import get_logger, new_correlation_id
 from paios.orchestrator.router import Domain, IntentCategory, RoutedRequest
 
@@ -93,6 +94,15 @@ class Orchestrator:
             executor=TaskExecutor(registry=registry),
         )
         response = await orchestrator.handle(request, messages, system)
+
+    Usage (with memory — Phase 4+)::
+
+        memory = await get_memory_adapter()
+        orchestrator = Orchestrator(
+            provider=get_llm_provider(),
+            memory=memory,
+        )
+        response = await orchestrator.handle(request, messages, system)
     """
 
     def __init__(
@@ -100,6 +110,7 @@ class Orchestrator:
         provider: LLMProvider,
         planner: "PlannerAgent | None" = None,
         executor: "TaskExecutor | None" = None,
+        memory: MemoryPort | None = None,
     ) -> None:
         """
         Args:
@@ -111,15 +122,21 @@ class Orchestrator:
             executor: Optional ``TaskExecutor``. Must be provided together
                       with ``planner`` to enable full execution. If only one
                       of the two is supplied, the placeholder is used.
+            memory:   Optional ``MemoryPort``. When provided, the Orchestrator
+                      exposes memory to future phases (e.g. DIRECT_QUERY
+                      short-circuit for streak/progress queries). When absent,
+                      all memory-dependent features are silently skipped.
         """
         self._provider = provider
         self._planner = planner
         self._executor = executor
+        self._memory = memory
         log.info(
             "orchestrator_init",
             provider=type(provider).__name__,
             planner=type(planner).__name__ if planner is not None else None,
             executor=type(executor).__name__ if executor is not None else None,
+            memory=type(memory).__name__ if memory is not None else None,
         )
 
     # ── Public API ────────────────────────────────────────────────────────
@@ -369,8 +386,10 @@ def get_orchestrator() -> Orchestrator:
     Mirrors the factory pattern used in ``adapters/llm/factory.py``.
     Call this in production code; inject a fake provider in unit tests.
 
-    Note: PlannerAgent and TaskExecutor are not wired here by default.
-    Wire them explicitly when the full multi-step pipeline is ready.
+    Note: PlannerAgent, TaskExecutor, and MemoryPort are not wired here.
+    The CLI (``cli/app.py``) awaits ``get_memory_adapter()`` and injects
+    the result via the ``memory`` parameter.  Wire planner/executor
+    explicitly when the full multi-step pipeline is needed.
     """
     from paios.adapters.llm.factory import get_llm_provider  # local import: avoids circular
 
