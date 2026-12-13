@@ -20,8 +20,8 @@ The LLM is the reasoning engine. Python does everything else.
 
 ```bash
 # Clone the repo
-git clone <your-repo-url>
-cd paios
+git clone https://github.com/PVSSP656/NexusOS.git
+cd NexusOS
 
 # Create virtual environment
 python -m venv .venv
@@ -128,4 +128,6 @@ paios/
 
 ---
 
-*Built for Subbu · 24MMI0011 · VIT Vellore · IIT JAM Mathematics 2027*
+## Project context
+
+NexusOS is an independent personal project exploring modular, local-first AI systems. Phase labels describe the development plan and should not be interpreted as a production-readiness claim.
